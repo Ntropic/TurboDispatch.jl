@@ -1,18 +1,20 @@
-@testset "precompiled declarations remain updateable" begin
+@testset "downstream package cache" begin
     root=dirname(@__DIR__)
     code="""
         using PrecompileFixture, TurboDispatch
-        const F = PrecompileFixture
-        original = only(F.check())
-        @eval PrecompileFixture struct Added <: Item; value::Int; end
-        @dispatchadd F.Added
-        xs = tagged(F.Item, Any[F.Added(7), F.First(3)])
-        @assert xs[1].tag != original.tag && xs[2].tag == original.tag
-        @assert F.score(xs[1]) == 7
-        @dispatchupdate
-        @assert only(F.check()).tag == original.tag
+        const F=PrecompileFixture
+        struct Later <: F.Regime end
+        @dispatchupdate F.ParamItem
+        @assert familyunion(F.ParamItem{Later}) === F.Scalar{Later}
+        @assert only(TurboDispatch.hottypes(TurboDispatch.current(F.ParamItem{Later}))) === F.Scalar{Later}
+        xs=familyunion(F.Item)[F.First(3),F.Second(1)]
+        @assert F.check(xs)==2
+        struct Added <: F.Item; n::Int; end
+        @assert F.run(Added(4))==4
+        @dispatchadd Added
+        @assert Added <: familyunion(F.Item)
+        @assert F.run(Added(4))==4
         """
-    cmd=`$(Base.julia_cmd()) --startup-file=no --project=$root -e $code`
     paths=join((root,joinpath(@__DIR__,"fixtures"),"@stdlib"),Sys.iswindows() ? ';' : ':')
-    @test success(addenv(cmd,"JULIA_LOAD_PATH"=>paths))
+    @test success(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$root -e $code`,"JULIA_LOAD_PATH"=>paths))
 end

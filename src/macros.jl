@@ -1,201 +1,277 @@
 function typename(ex)
     ex isa Symbol && return ex
-    ex isa Expr || throw(ArgumentError("expected a type declaration"))
-    ex.head in (:(<:),:curly) && return typename(ex.args[1])
-    throw(ArgumentError("unsupported type declaration"))
+    ex isa Expr && ex.head in (:(<:),:curly) && return typename(ex.args[1])
+    throw(ArgumentError("expected a type declaration"))
 end
+
+function finitevalues(values)
+    Base.IteratorSize(typeof(values)) isa Union{Base.HasLength,Base.HasShape} ||
+        throw(ArgumentError("refinement values must have a finite length"))
+    values
+end
+
+function refinement(spec)
+    entries = Meta.isexpr(spec,:tuple) ? spec.args : [spec]
+    groups = map(entries) do entry
+        Meta.isexpr(entry,:where) || throw(ArgumentError("use Member{N} where {N in values}"))
+        member,bounds... = entry.args
+        bindings = map(bounds) do bound
+            Meta.isexpr(bound,:call,3) && bound.args[1] in (:in,:∈) && bound.args[2] isa Symbol ||
+                throw(ArgumentError("each refinement parameter needs a finite set of values"))
+            Expr(:(=),bound.args[2],Expr(:call,GlobalRef(@__MODULE__,:finitevalues),bound.args[3]))
+        end
+        Expr(:generator,member,bindings...)
+    end
+    :(Iterators.flatten(($(groups...),)))
+end
+
 """
-    @dispatchfamily Family [hot=(CommonType, AbstractGroup)]
+    @dispatchfamily A [hot=T] [refine=(Block{N} where {N in 1:3})]
+    @dispatchfamily (Root{R} where R<:Regime) [hot=T{R}] [refine=(Block{N,R} where {N in 1:2})]
+    @dispatchfamily (Root{R,S} where {R<:Regime,S<:Style})
+    @dispatchfamily Alias{R} = Root{R} [refine=(Block{N,R} where {N in 1:2})]
 
-**Inputs**
+- Inputs — a union or abstract type, an optional hot type or tuple of hot types, and optional refinement cases.
+- Output — the union of the family's members, or `nothing` for bounded expansion.
 
-- `Family` — an abstract type, an inline abstract type declaration, or a union.
-- `hot` — optional priority types or groups. Use `()` to clear priorities.
-
-**Outputs**
-
-- The declared family type.
-
-Discover concrete members and rebuild prepared overloads while preserving existing tags.
+Discover members and make the configuration available to every operation on this family.
 """
 macro dispatchfamily(ex,options...)
-    declaration=ex isa Expr && ex.head === :abstract ? ex : nothing
-    name=declaration === nothing ? ex : typename(ex.args[1])
-    keywords=Any[]
-    for option in options
-        option isa Expr && option.head===:(=) && option.args[1]===:hot ||
-            throw(ArgumentError("use @dispatchfamily Root hot=(CommonType, ...)"))
-        isempty(keywords) || throw(ArgumentError("hot may only be specified once"))
-        push!(keywords,Expr(:kw,:order,option.args[2]))
+    decl = Meta.isexpr(ex,:abstract)
+    A = decl ? typename(ex.args[1]) : ex
+    kws = Expr(:parameters)
+    for opt in options
+        Meta.isexpr(opt,:(=),2) && opt.args[1] in (:hot,:refine) || throw(ArgumentError("expected hot or refine"))
+        name,value = opt.args
+        push!(kws.args,Expr(:kw,name,name===:refine ? refinement(value) : value))
     end
-    configure=Expr(:call,GlobalRef(@__MODULE__,:declarefamily!),Expr(:parameters,keywords...),QuoteNode(__module__),name)
-    esc(quote
-        $(declaration === nothing ? nothing : declaration)
-        $configure
-        $name
-    end)
+    if Meta.isexpr(ex,:(=),2)
+        alias,rhs = ex.args
+        Meta.isexpr(alias,:curly,2) && alias.args[1] isa Symbol && alias.args[2] isa Symbol ||
+            throw(ArgumentError("expected Alias{R} = Root{R}"))
+        name,R = alias.args
+        body = Meta.isexpr(rhs,:where) ? first(rhs.args) : rhs
+        Meta.isexpr(body,:curly,2) && body.args[2] === R ||
+            throw(ArgumentError("expected an open Root{$R}"))
+        root = rhs === body ? body.args[1] : rhs
+        defaults = Dict(:hot=>:(()),:refine=>:(()))
+        for kw in kws.args
+            defaults[kw.args[1]]=kw.args[2]
+        end
+        settings = :($R -> (hot=$(defaults[:hot]),refine=$(defaults[:refine])))
+        define = GlobalRef(@__MODULE__,:definealias)
+        return esc(:(const $name = $define($(QuoteNode(__module__)),$root,$settings)))
+    end
+    if Meta.isexpr(ex, :where)
+        body = ex
+        bounds = Any[]
+        while Meta.isexpr(body, :where)
+            append!(bounds, body.args[2:end])
+            body = first(body.args)
+        end
+        if Meta.isexpr(body, :curly) && all(b -> Meta.isexpr(b, :(<:), 2) && b.args[1] isa Symbol, bounds)
+            discover = GlobalRef(@__MODULE__, :leaves)
+            visit = gensym(:visit)
+            register = Expr(:call, visit, kws, body)
+            # Nest in binding order so later bounds can use earlier parameters.
+            for bound in reverse(bounds)
+                parameter, upper = bound.args
+                register = quote
+                    for $parameter in $discover($upper)
+                        $(GlobalRef(Base, :isconcretetype))($parameter) && $register
+                    end
+                end
+            end
+            remember = GlobalRef(@__MODULE__, :registerbounded)
+            return esc(:($remember($(QuoteNode(__module__)), $(body.args[1]), $visit -> $register)))
+        end
+    end
+    call = Expr(:call,GlobalRef(@__MODULE__,:configure),kws,QuoteNode(__module__),A)
+    esc(Expr(:block,decl ? ex : nothing,call))
 end
+
 """
-    @dispatchadd Type
-    @dispatchadd struct Member <: Root ... end
+    @dispatchadd T
 
-**Inputs**
+- Input — an existing type or inline type declaration.
+- Output — `nothing`.
 
-- `Type` — an existing type or an inline type declaration.
-
-**Outputs**
-
-- `nothing`.
-
-Register the type with all matching declared families and rebuild prepared overloads.
+Register the type with matching abstract families.
 """
 macro dispatchadd(ex)
-    declaration=ex isa Expr && ex.head in (:struct,:abstract) ? ex : nothing
-    name=declaration===nothing ? ex : typename(ex.args[ex.head === :struct ? 2 : 1])
-    register=GlobalRef(@__MODULE__,:registermember!)
-    esc(quote
-        $(declaration===nothing ? nothing : declaration)
-        $register($name)
-        $(GlobalRef(@__MODULE__,:updatedispatchers!))(;mod=$(QuoteNode(__module__)))
-    end)
-end
-"""
-    @dispatchupdate [Family]
-
-**Inputs**
-
-- `Family` — the family to rescan. Omit it to rescan all families.
-
-**Outputs**
-
-- `nothing`.
-
-Discover new members and rebuild prepared overloads outside concurrent dispatch calls.
-"""
-macro dispatchupdate(roots...)
-    length(roots)<=1 || throw(ArgumentError("use @dispatchupdate or @dispatchupdate Family"))
-    Expr(:call,GlobalRef(@__MODULE__,:updatefamilies!),Expr(:parameters,Expr(:kw,:mod,QuoteNode(__module__))),map(esc,roots)...)
+    decl = ex isa Expr && ex.head in (:struct,:abstract)
+    T = decl ? typename(ex.args[ex.head===:struct ? 2 : 1]) : ex
+    esc(Expr(:block,decl ? ex : nothing,Expr(:call,GlobalRef(@__MODULE__,:addmember),QuoteNode(__module__),T)))
 end
 
 """
-    @turbodispatch f(::Family, extra::ExtraType)
-    @turbodispatch result = f(x::Family, extra::ExtraType)
-    @turbodispatch :lazy f(::Family)::ReturnType
-    @turbodispatch f(::Family) tag=ResultFamily
+    @dispatchupdate [A]
 
-**Inputs**
+- Input — an optional declared family type.
+- Output — `nothing`.
 
-- `f` — the function to prepare.
-- `::Family` or `x::Family` — a tagged argument from a declared family.
-- `extra::ExtraType` — an ordinary positional argument.
-- `:lazy` — optional first-use compilation on Julia 1.13.3 for Linux x86-64, at runtime.
-- `::ReturnType` — optional result type assertion.
-- `tag` — a declared output family or a tuple of types for a tuple result.
-
-**Outputs**
-
-- A prepared callable or, in assignment form, the result of the call.
-
-Install overloads that let the function accept tagged arguments.
-With `tag=(Int, ResultFamily)`, the first field must be an `Int` and the second is tagged with `ResultFamily`.
-In assignment form, annotations naming declared families select the tagged arguments. Other arguments pass through. Define the function and declare its families before the caller.
+Rediscover members and expand bounded declarations for the specified root or all families.
 """
-macro turbodispatch(signature,options...)
-    if signature isa Expr && signature.head === :(=)
-        isempty(options) || throw(ArgumentError("use @turbodispatch result = f(x::Family, extra::ExtraType)"))
-        return esc(Base.invokelatest(dispatchcall!,__module__,signature))
+macro dispatchupdate(as...)
+    length(as)<=1 || throw(ArgumentError("expected at most one family"))
+    mod=QuoteNode(__module__)
+    target = isempty(as) ? nothing : esc(only(as))
+    :(updatefamilies($mod, $target))
+end
+
+"""
+    @unsupported f(args...) = error(...)
+
+Mark a fallback method. TurboDispatch routes concrete combinations that select
+it to one shared call.
+"""
+macro unsupported(ex)
+    ex isa Expr && ex.head in (:function, :(=)) && length(ex.args) == 2 ||
+        throw(ArgumentError("expected a method definition"))
+    signature, body = ex.args
+    head = signature
+    while head isa Expr && head.head in (:where, :(::))
+        head = first(head.args)
     end
-    compilation=:eager
-    if signature isa QuoteNode
-        signature.value===:lazy || throw(ArgumentError("the optional first argument must be :lazy"))
-        isempty(options) && throw(ArgumentError("a function signature must follow :lazy"))
-        compilation=:lazy
-        signature,options=first(options),Base.tail(options)
-    end
-    return_type=nothing
-    if signature isa Expr && signature.head===:(::) && length(signature.args)==2
-        signature,return_type=signature.args
-    end
-    signature isa Expr && signature.head === :call || throw(ArgumentError("use @turbodispatch f(::Root, context::ContextType) with bound root types"))
-    f=signature.args[1]
-    roots=Any[];arguments=Any[];forwarded=Any[];positions=Int[]
-    for arg in signature.args[2:end]
-        arg isa Expr && arg.head === :(::) || throw(ArgumentError("each argument must have a type annotation"))
-        name=gensym(:argument)
-        if length(arg.args)==1
-            push!(positions,length(roots)+1)
-            A=arg.args[1]
-            tagged_type=Expr(:curly,GlobalRef(@__MODULE__,:TaggedArg),A)
-            push!(arguments,:($name::$tagged_type))
+    Meta.isexpr(head, :call) || throw(ArgumentError("expected a method definition"))
+    esc(Expr(ex.head, signature, Expr(:block, Expr(:meta, :turbodispatch_unsupported), body)))
+end
+
+"""
+    @turbodispatch f(::Family, ::Int)
+    @turbodispatch result = f(x::Family, offset::Int)
+    @turbodispatch result = f(x::Family, offset)
+    @turbodispatch f(::Family, ::Int) inline=:auto
+    @turbodispatch f(::Family, ::Family) supported=predicate
+    @turbodispatch (f(::T, ::T) where T<:Family)
+
+- Inputs — an existing function and positional arguments annotated with unions, declared families, or forwarded types.
+- Output — a reusable callable or, in assignment form, the result.
+
+Annotated families select branches. Unannotated arguments pass through and may
+specialize the selected call. Assignment form can use local functions and types.
+If any argument uses `::Dispatch{T}`, only marked arguments select branches.
+Choose `:inline`, `:noinline`, or `:auto` (default) for the calls selected by the dispatcher.
+Repeated bounded parameters require equal concrete types. The `supported`
+predicate selects admissible combinations of argument types.
+"""
+macro turbodispatch(ex, options...)
+    mode = Val(:auto)
+    predicate = nothing
+    seen = Set{Symbol}()
+    for option in options
+        Meta.isexpr(option, :(=), 2) || throw(ArgumentError("expected inline or supported"))
+        name, value = option.args
+        key = name === :noinline ? :inline : name
+        key in (:inline, :supported) && !(key in seen) ||
+            throw(ArgumentError("expected distinct inline and supported options"))
+        push!(seen, key)
+        if name === :supported
+            predicate = value
+        elseif name === :noinline && value isa Bool
+            mode = Val(value ? :noinline : :auto)
+        elseif name === :inline && value isa QuoteNode && value.value in (:inline, :noinline, :auto)
+            mode = Val(value.value)
         else
-            A=arg.args[2]
-            push!(arguments,:($name::$A))
+            throw(ArgumentError("expected inline=:inline, inline=:noinline, or inline=:auto"))
         end
-        push!(roots,A);push!(forwarded,name)
     end
-    isempty(positions) && throw(ArgumentError("at least one unnamed ::Root argument is needed to install a tagged overload"))
-    registered=gensym(:registered)
-    methods=Any[]
-    for (axis,pos) in enumerate(positions)
-        overload=copy(arguments)
-        for (j,p) in enumerate(positions)
-            name=forwarded[p]; A=roots[p]
-            if j<axis
-                overload[p]=:($name::$A)
-            elseif j>axis
-                tagtype=Expr(:curly,GlobalRef(@__MODULE__,:TaggedArg),A)
-                overload[p]=:($name::Union{$A,$tagtype})
+    assignment = Meta.isexpr(ex,:(=),2)
+    call = assignment ? ex.args[2] : ex
+    bounds = Dict{Symbol,Any}()
+    while Meta.isexpr(call, :where)
+        for bound in call.args[2:end]
+            Meta.isexpr(bound, :(<:), 2) && first(bound.args) isa Symbol ||
+                throw(ArgumentError("expected a type parameter with an upper bound"))
+            parameter, upper = bound.args
+            haskey(bounds, parameter) && throw(ArgumentError("duplicate bounded parameter"))
+            bounds[parameter] = upper
+        end
+        call = first(call.args)
+    end
+    firstposition = Dict{Symbol,Int}()
+    pairs = Tuple{Int,Int}[]
+    Meta.isexpr(call,:call) || throw(ArgumentError("expected an annotated function call"))
+    types,values = Any[],Any[]
+    bindings = Dict{Int,Expr}()
+    splats = Symbol[]
+    marked = Any[]
+    for a in call.args[2:end]
+        if assignment && Meta.isexpr(a, :..., 1)
+            saved = gensym(:splat)
+            push!(splats, saved)
+            bindings[length(values)+1] = :($saved = ($(only(a.args))...,))
+            push!(types, Expr(:..., Expr(:call, GlobalRef(@__MODULE__, :splattypes), saved)))
+            push!(values, Expr(:..., saved))
+            continue
+        end
+        if assignment && !Meta.isexpr(a, :(::))
+            a isa Expr && a.head in (:parameters, :kw, :...) &&
+                throw(ArgumentError("expected positional arguments"))
+            push!(types, Any)
+            push!(values, a)
+            continue
+        end
+        Meta.isexpr(a,:(::)) || throw(ArgumentError("every argument needs a type annotation"))
+        annotation = last(a.args)
+        explicit = Meta.isexpr(annotation, :curly) && first(annotation.args) === :Dispatch
+        if explicit
+            length(annotation.args) == 2 || throw(ArgumentError("expected Dispatch{T}"))
+            annotation = annotation.args[2]
+        end
+        position = length(types) + 1
+        if haskey(bounds, annotation)
+            isempty(bindings) || throw(ArgumentError("put splats after bounded arguments"))
+            leader = get!(firstposition, annotation, position)
+            position == leader || push!(pairs, (leader, position))
+            position = leader
+            annotation = bounds[annotation]
+        end
+        if explicit
+            index = isempty(splats) ? position :
+                Expr(:call, +, position - length(splats), [Expr(:call, length, saved) for saved in splats]...)
+            index in marked || push!(marked, index)
+        end
+        push!(types, annotation)
+        if assignment
+            length(a.args)==2 || throw(ArgumentError("expected value::Type"))
+            push!(values,first(a.args))
+        end
+    end
+    length(firstposition) == length(bounds) || throw(ArgumentError("each bound must annotate an argument"))
+    if !isempty(pairs) || predicate !== nothing || !isempty(marked)
+        positions = isempty(marked) ? Val(nothing) : Expr(:call, Val, Expr(:tuple, marked...))
+        mode = Expr(:call, GlobalRef(@__MODULE__, :dispatchconstraints), mode, Val(Tuple(pairs)), predicate, positions)
+    end
+    if assignment
+        fn = first(call.args)
+        ordered = Any[]
+        if !isempty(bindings)
+            # Evaluate the function and positional arguments in call order.
+            savedfn = gensym(:function)
+            push!(ordered, :($savedfn = $fn))
+            fn = savedfn
+            for i in eachindex(values)
+                if haskey(bindings, i)
+                    push!(ordered, bindings[i])
+                else
+                    saved = gensym(:argument)
+                    push!(ordered, :($saved = $(values[i])))
+                    values[i] = saved
+                end
             end
         end
-        call=Expr(:call,f,overload...)
-        method=Expr(:(=),call,Expr(:block,Expr(:call,registered,forwarded...)))
-        push!(methods,Expr(:macrocall,GlobalRef(Base,Symbol("@inline")),LineNumberNode(0),method))
+        S = Expr(:curly, Tuple, types...)
+        invoke = GlobalRef(@__MODULE__, :calloperation)
+        body = Expr(:call, invoke, QuoteNode(__module__), fn, S, mode, values...)
+        isempty(ordered) || (body = Expr(:let, Expr(:block, ordered...), Expr(:block, body)))
+        return esc(Expr(:(=), first(ex.args), body))
     end
-    register=GlobalRef(@__MODULE__,:registerfunction!)
-    keywords=Any[Expr(:kw,:dispatch_positions,Tuple(positions)),Expr(:kw,:compilation,QuoteNode(compilation))]
-    return_type===nothing || push!(keywords,Expr(:kw,:return_type,return_type))
-    if !isempty(options)
-        length(options)==1 || throw(ArgumentError("only one tag option is supported"))
-        option=only(options)
-        option isa Expr && option.head===:(=) && option.args[1]===:tag ||
-            throw(ArgumentError("use tag=ResultFamily to tag the result"))
-        push!(keywords,Expr(:kw,:tag,option.args[2]))
+    S = Tuple{map(t->Core.eval(__module__,t),types)...}
+    mode isa Expr && (mode = Core.eval(__module__, mode))
+    lock(registrylock) do
+        Base.invokelatest(installkernel,__module__,S,Core.eval(__module__,first(call.args)),mode)
     end
-    registration=Expr(:call,register,Expr(:parameters,keywords...),f,roots...)
-    body=quote
-        const $registered=$registration
-        $(methods...)
-        $registered
-    end
-    esc(:($(GlobalRef(@__MODULE__,:installdispatch!))($(QuoteNode(__module__)),$(QuoteNode(body)),$(QuoteNode(registered)),($(roots...),),$f,$(Tuple(positions)))))
-end
-
-function dispatchcall!(mod,assignment)
-    result,call=assignment.args
-    call isa Expr && call.head === :call ||
-        throw(ArgumentError("expected an annotated function call on the right-hand side"))
-    f=call.args[1]
-    signature=Expr(:call,f)
-    direct=Expr(:call,f)
-    lock(REGISTRY_LOCK) do
-        roots=map(call.args[2:end]) do arg
-            arg isa Expr && arg.head === :(::) && length(arg.args)==2 ||
-                throw(ArgumentError("each call argument needs a value and a type annotation"))
-            value,annotation=arg.args
-            root=Core.eval(mod,annotation)
-            root isa Type || throw(ArgumentError("argument annotations must name types"))
-            push!(signature.args,isdeclared(root) ? Expr(:(::),root) : Expr(:(::),gensym(:ordinary),root))
-            push!(direct.args,value)
-            root
-        end
-        positions=Tuple(i for i in eachindex(roots) if isdeclared(roots[i]))
-        isempty(positions) && throw(ArgumentError("declare at least one argument family with @dispatchfamily first"))
-        callable=Core.eval(mod,f)
-        installed=any(item->item[4]==Tuple(roots) && item[5]===callable && item[6]==positions,declarations())
-        if !installed
-            install=Expr(:macrocall,GlobalRef(@__MODULE__,Symbol("@turbodispatch")),LineNumberNode(0),signature)
-            Core.eval(mod,install)
-        end
-    end
-    Expr(:(=),result,direct)
+    op = Expr(:call,GlobalRef(@__MODULE__,:operation),S,first(call.args),mode)
+    esc(op)
 end

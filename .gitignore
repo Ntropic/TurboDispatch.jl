@@ -10,6 +10,7 @@ Manifest-v*.toml
 docs/build/
 
 # Local tooling and scratch files
+/.scratch/
 .agents/
 .codex/
 .aws/

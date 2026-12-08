@@ -1,51 +1,40 @@
 # API reference
 
-## Families and dispatch functions
+## Dispatch functions
 
-Use an unnamed family type at each tagged argument position. For example, `@turbodispatch f(::Left, offset::Int, ::Right)` selects a method using both tags and forwards `offset`.
+Use `Dispatch{T}` in an annotation to choose tree arguments explicitly. Once
+any argument is marked, unmarked arguments keep their type annotations and
+pass through. A call without any family or union arguments uses Julia dispatch.
+
+```julia
+const fastshift = @turbodispatch shift(::Dispatch{Items}, ::Union{Int,Float64})
+```
+
+```@docs
+@turbodispatch
+@unsupported
+```
+
+A repeated type parameter shares one tree lookup. The `supported` predicate
+receives argument types at preparation time, or at runtime for open cases.
+
+```julia
+comparable(A, B) = A === B
+@unsupported combine(x::Item, y::Item) = throw(ArgumentError("unsupported pair"))
+combine(x::Count, y::Count) = x.n + y.n
+const filtered = @turbodispatch combine(::Item, ::Item) supported=comparable
+const diagonal = @turbodispatch (combine(::T, ::T) where T<:Item)
+```
+
+Rejected combinations call a marked fallback covering the signature, or throw
+`ArgumentError` if there is none.
+
+## Families
 
 ```@docs
 @dispatchfamily
-@turbodispatch
-```
-
-Use `tag=ResultFamily` to wrap a result for another dispatched call. For a tuple result, each position names either a declared family to tag or an ordinary type to check and pass through. Here `ResultFamily` is declared with `@dispatchfamily`, and `describe` returns an integer and a member of that family.
-
-```julia
-@turbodispatch describe(::Item) tag=(Int, ResultFamily)
-count, tagged_result = describe(tagged_item)
-```
-
-## Tagged values
-
-```@docs
-tagged
-TaggedArg
-raw
-```
-
-Use `tagged` to wrap a family member and `raw` to recover the original value.
-
-```julia
-const NumberPair = Union{Int,Float64}
-@dispatchfamily NumberPair
-value = tagged(NumberPair, 7)
-raw(value)
-```
-
-## Updating a family
-
-After adding or changing methods, run `@dispatchupdate Family` outside concurrent dispatch calls. Existing tags stay valid.
-
-```@docs
+familyunion
+DispatchVector
 @dispatchadd
 @dispatchupdate
-```
-
-Given a declared `Signal` family, use `@dispatchadd` to register `Step` immediately. Define `Ramp` separately and discover it with `@dispatchupdate`.
-
-```julia
-@dispatchadd struct Step <: Signal end
-struct Ramp <: Signal end
-@dispatchupdate Signal
 ```

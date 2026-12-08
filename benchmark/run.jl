@@ -4,11 +4,9 @@ const N = isempty(ARGS) ? 4 : parse(Int,ARGS[1])
 const ARITIES = length(ARGS)<2 || ARGS[2]=="both" ? (1,2) : (parse(Int,ARGS[2]),)
 const BACKEND = length(ARGS)<3 ? :binary : Symbol(ARGS[3])
 const WORKLOAD = length(ARGS)<4 ? :uniform : Symbol(ARGS[4])
-const COMPILATION = length(ARGS)<5 ? :eager : Symbol(ARGS[5])
 @assert N in (4,8,16) && all(n->n in (1,2),ARITIES)
 @assert BACKEND in (:direct,:binary,:julia,:manual,:wrapped,:light,:sum,:unity)
-@assert WORKLOAD in (:uniform,:hot) && COMPILATION in (:eager,:lazy)
-@assert COMPILATION===:eager || BACKEND===:binary
+@assert WORKLOAD in (:uniform,:hot)
 
 abstract type Item end
 const TYPES = ntuple(N) do i
@@ -72,13 +70,6 @@ function referencepair(i,j,x,y)
     end
 end
 
-@noinline function sweep(r::R,arrays::Tuple) where R
-    total=0
-    @inbounds for i in eachindex(first(arrays))
-        total+=r(map(a->tagged(a,i),arrays)...)::Int
-    end
-    total
-end
 @noinline function ordinary(f::F,arrays::Tuple) where F
     total=0
     @inbounds for i in eachindex(first(arrays))
@@ -132,7 +123,7 @@ function directbaseline(f,inputs,ids,n,expected)
 end
 const EXTERNAL = BACKEND in (:manual,:wrapped,:light,:sum,:unity)
 function main()
-    println("Julia ",VERSION," CPU ",Sys.CPU_NAME," types=",N," backend=",BACKEND," workload=",WORKLOAD," compilation=",COMPILATION)
+    println("Julia ",VERSION," CPU ",Sys.CPU_NAME," types=",N," backend=",BACKEND," workload=",WORKLOAD)
     @assert length(unique(sizeof.(TYPES)))==N
     rng=MersenneTwister(42)
     ids=ntuple(_->WORKLOAD===:hot ? shuffle!(rng,[fill(1,6554);rand(rng,2:N,1638)]) : rand(rng,1:N,8192),2)
@@ -140,7 +131,7 @@ function main()
     for n in ARITIES
         f=n==1 ? score : pair
         inputs=arrays[1:n]
-        r=BACKEND===:binary ? f : nothing
+        r=n==1 ? single : double
         fingerprints=[Int[] for _ in 1:N^n]
         checkrng=MersenneTwister(73)
         for _ in 1:4
@@ -150,7 +141,6 @@ function main()
                 Any[T(Tuple(data[1:i])) for (i,T) in enumerate(TYPES)]
             end
             entries=EXTERNAL ? map(adapterentries,seeds) : nothing
-            taggedseeds=BACKEND===:binary ? map(a->tagged(Item,a),seeds) : nothing
             for (slot,index) in enumerate(CartesianIndices(ntuple(_->N,n)))
                 wanted=n==1 ? referencescore(index[1],seeds[1][index[1]].n) :
                     referencepair(index[1],index[2],seeds[1][index[1]].n,seeds[2][index[2]].n)
@@ -159,7 +149,7 @@ function main()
                 elseif BACKEND in (:julia,:direct)
                     f(ntuple(k->seeds[k][index[k]],n)...)
                 else
-                    r(ntuple(k->tagged(taggedseeds[k],index[k]),n)...)
+                    r(ntuple(k->seeds[k][index[k]],n)...)
                 end
                 @assert actual==wanted
                 push!(fingerprints[slot],actual)
@@ -175,25 +165,18 @@ function main()
             adapted=map(adapterentries,inputs)
             measure("$n-arg-$BACKEND",()->libraryloop(adapted...),expected,8192)
         elseif BACKEND===:julia
-            plain=map(a->Vector{Item}(a),inputs)
+            plain=map(a->Vector{familyunion(Item)}(a),inputs)
             measure("$n-arg-Julia",()->ordinary(f,plain),expected,8192)
         else
-            taggedinputs=map(a->tagged(Item,a),inputs)
-            bytes=measure("$n-arg-$BACKEND",()->sweep(r,taggedinputs),expected,8192)
-            COMPILATION===:eager && @assert bytes==0
+            plain=map(a->Vector{familyunion(Item)}(a),inputs)
+            measure("$n-arg-$BACKEND",()->ordinary(r,plain),expected,8192)
         end
     end
 end
 if EXTERNAL
     include("adapters.jl")
     installadapter()
-elseif BACKEND===:binary
-    if COMPILATION===:lazy
-        @turbodispatch :lazy score(::Item)
-        @turbodispatch :lazy pair(::Item,::Item)
-    else
-        @turbodispatch score(::Item)
-        @turbodispatch pair(::Item,::Item)
-    end
 end
+const single=@turbodispatch score(::Item)
+const double=@turbodispatch pair(::Item,::Item)
 abspath(PROGRAM_FILE)==(@__FILE__) && main()

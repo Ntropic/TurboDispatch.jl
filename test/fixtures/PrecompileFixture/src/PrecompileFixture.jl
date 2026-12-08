@@ -1,14 +1,16 @@
 module PrecompileFixture
 using TurboDispatch
-@dispatchfamily abstract type Item end
-@dispatchadd struct First <: Item
-    value::Int
-end
-score(x::Item)=x.value
-function check()
-    v=tagged(Item,Item[First(3)])
-    @turbodispatch result = score(v[1]::Item)
-    @assert result==3
-    v
-end
+abstract type Item end
+struct First <: Item; n::Int; end
+struct Second <: Item; n::Int; end
+@dispatchfamily Item
+f(x::Item)=x.n
+f(x::Second)=-x.n
+const run=@turbodispatch f(::Item)
+check(xs)=sum(run,xs)
+precompile(check,(Vector{Union{First,Second}},))
+abstract type Regime end
+abstract type ParamItem{R} end
+struct Scalar{R} <: ParamItem{R} end
+@dispatchfamily (ParamItem{R} where R<:Regime) hot=Scalar{R}
 end

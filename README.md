@@ -10,11 +10,20 @@
 
 **Binary dispatch trees for faster multiple dispatch in Julia.**
 
-- Declare a group of types to dispatch on. TurboDispatch assigns each concrete type in the group an integer tag.
-- Tag values with `tagged`, or let `push!` and `append!` tag them as you add them to a tagged array.
-- `@turbodispatch` generates a binary tree that uses the stored argument tags to select an existing Julia method.
 
-## Install
+
+
+| Types per argument | Native Julia | TurboDispatch  |
+|---:|---:|---:|
+| 4x4 | 86.29 ns | 1.80 ns (**47.9×**) |
+| 8x8 | 106.89 ns | 2.85 ns (**37.5×**) |
+| 16x16 | 161.65 ns | 3.56 ns (**45.4×**) |
+
+Measured with Julia 1.13.3 on Ryzen7 7950X. [Benchmark details](docs/src/benchmarks.md)
+
+## Installation
+
+Install TurboDispatch with Julia’s package manager.
 
 ```julia
 using Pkg
@@ -23,9 +32,9 @@ Pkg.add(url="https://github.com/Ntropic/TurboDispatch.jl")
 
 ## Basic usage
 
-#### Declare a family
+#### Register a family
 
-Here, `shift` accepts four kinds of `Item`. These four concrete types form a *family*. Declare their common supertype with `@dispatchfamily Item` to assign each member a tag.
+Register a `@dispatchfamily` from an abstract type (`Item`) and create a union (`Items`) from its subtypes. 
 
 ```julia
 using TurboDispatch
@@ -34,52 +43,48 @@ abstract type Item end
 struct Count <: Item; n::Int; end
 struct Level <: Item; value::Float64; end
 struct Phasor <: Item; amplitude::ComplexF64; end
-struct Samples <: Item; values::Vector{Int}; end
-@dispatchfamily Item
+struct Samples{N} <: Item; values::Array{Int,N}; end
+const Items = @dispatchfamily Item hot=Count refine=(Samples{N} where {N in 1:2})
 ```
+Dispatchfamilies have two additional but optional parameters, `hot` to create fast paths for the most common elements in the union and `refine` to expand the dispatch tree for selected subtypes.
 
-#### Tag a value or a vector
-
-`tagged(Item, x)` returns a `TaggedArg{Item}` for a single item or a `Vector{TaggedArg{Item}}` for a vector of items. `raw` unwraps a tagged value.
-
+You can also register an existing union to configure its dispatch tree.
 ```julia
-level = tagged(Item, Level(5.5))
-raw(level)  # Level(5.5)
-
-items = tagged(Item, [Count(3)])
-push!(items, level)  # Reuses the existing tag.
-push!(items, Phasor(3 + 4im))
-append!(items, [Samples([1, 2, 3])])
+const Scalars = Union{Count,Level}
+@dispatchfamily Scalars hot=Count
 ```
-
-`push!` tags one value on insertion. `append!` does the same for each value in an iterator.
 
 #### Dispatch Function
 
-Define the ordinary methods first. At the call site, `@turbodispatch` dispatches on the tag of the `Item` argument and passes `offset::Int` through.
+Define the methods and annotate the union argument at the call site.
 
 ```julia
 shift(x::Count, offset::Int) = x.n + offset
-shift(x::Level, offset::Int) = round(Int, x.value) + offset
-shift(x::Phasor, offset::Int) = round(Int, abs(x.amplitude)) + offset
-shift(x::Samples, offset::Int) = sum(x.values) + offset
+shift(x::Level, offset::Int) = x.value + offset
+shift(x::Phasor, offset::Int) = x.amplitude + offset
+shift(x::Samples, offset::Int) = x.values .+ offset
 
-x = items[3]
 offset = 2
-@turbodispatch result = shift(x::Item, offset::Int)  # 7
+item = Samples([1, 2, 3])
+@turbodispatch result = shift(item::Items, offset::Int)  # [3, 4, 5]
 ```
 
-## Benchmark summary
+Save the dispatcher under its own name for repeated calls.
 
-Dispatch overhead in **ns/call**.
+```julia
+const shiftfast = @turbodispatch shift(::Items, ::Int)
+shiftfast(item, offset)  # [3, 4, 5]
+```
 
-|  <br>Types per argument | 1 argument<br>Julia → TurboDispatch | 2 arguments<br>Julia → TurboDispatch |
-|---:|---:|---:|
-| 4  | 14.98 → **0.85 (17.6×)** | 52.13 → **1.69 (30.8×)** |
-| 8  | 34.58 → **0.83 (41.7×)** | 63.29 → **2.19 (28.9×)** |
-| 16 | 46.05 → **1.07 (43.0×)** | 78.15 → **2.81 (27.8×)** |
+#### Dispatch vectors
 
-Speedup (in parentheses). Timings exclude tagging and without the cost of the actual function, additional timings of the tagging by case and comparison with other dispatch libraries in the docs in [Benchmarks](docs/src/benchmarks.md). Tested on Julia 1.13.3 (Ryzen 9 7950X).
+`DispatchVector{T}` brings union-like dispatch speed to vectors declared with an abstract family type. You can declare a `DispatchVector{T}` field before the family’s union exists.
+
+```julia
+items = DispatchVector{Item}()
+push!(items, Count(3))
+@turbodispatch result = shift(items[1]::Item, offset::Int)  # 5
+```
 
 ## Author
 

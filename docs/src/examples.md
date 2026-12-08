@@ -1,160 +1,173 @@
 # User Guide
 
+## Local dispatch
+
+The assignment form accepts local functions and types. Unannotated arguments
+are forwarded, including positional splats.
+
+```julia
+function bubblepair(terms::DispatchVector{V}, f, args...) where V
+    @turbodispatch result = f(terms[1]::V, terms[2]::V, args...)
+    return result
+end
+```
+
 ## Family management
 
-### Abstract-type families
+#### Register an abstract type
 
-Declare the common abstract type to register its concrete subtypes.
+Register an abstract type to discover its members and return their union.
 
 ```@example items
 using TurboDispatch
-
 abstract type Item end
 struct Count <: Item; n::Int; end
 struct Level <: Item; value::Float64; end
-@dispatchfamily Item
+const InitialItems = @dispatchfamily Item
 nothing # hide
 ```
 
-#### Register one new subtype
-
-Use `@dispatchadd` to register a specific subtype. Existing entries keep their tags.
+Use `@dispatchadd` for one new member or `@dispatchupdate` to rescan.
 
 ```@example items
 @dispatchadd struct Phasor <: Item; amplitude::ComplexF64; end
-nothing # hide
-```
-
-#### Rescan a family
-
-Define `Samples`, then use `@dispatchupdate Item` to discover it.
-
-```@example items
 struct Samples <: Item; values::Vector{Int}; end
 @dispatchupdate Item
 nothing # hide
 ```
 
-### Union-based families
+#### Register a union
 
-Declare a union to choose exactly which concrete types belong to the family.
+Register an existing union to configure its dispatch tree.
 
 ```@example items
-const ScalarItem = Union{Count,Level}
-@dispatchfamily ScalarItem
-
-scalars = tagged(ScalarItem, [Count(3)])
-push!(scalars, Level(5.5))
+const Scalars = Union{Count,Level}
+@dispatchfamily Scalars hot=Count
 nothing # hide
 ```
 
-To include another concrete type, declare a wider union. Use `raw` to recover the values and tag them for the wider family.
+Explicit unions can also be used directly, with default settings.
 
-```@example items
-const NumericItem = Union{ScalarItem,Phasor}
-@dispatchfamily NumericItem
+#### Dispatch vectors for abstract families
 
-numbers = tagged(NumericItem, raw(scalars))
-push!(numbers, Phasor(3 + 4im))
-@assert raw(numbers) == [Count(3), Level(5.5), Phasor(3 + 4im)] # hide
+Declare the field before registering the family. Construct the vector after registration.
+
+```@example recursive
+using TurboDispatch
+abstract type Node end
+struct Leaf <: Node end
+struct Branch <: Node
+    children::DispatchVector{Node}
+end
+@dispatchfamily Node
+children = DispatchVector{Node}()
+push!(children, Leaf())
+append!(children, [Leaf()])
+arity(::Leaf) = 0
+arity(x::Branch) = length(x.children)
+parent = Branch(children)
+@turbodispatch result = arity(parent.children[1]::Node)
+@assert result == 0 # hide
 nothing # hide
 ```
 
-## Tagging
+`push!`, `append!`, and indexed assignment check membership. Register all
+members before starting readers. Mutating the backing storage directly can
+cause undefined behavior.
 
-#### Tag and unwrap one value
+#### Parametric families
 
-Use `tagged` to wrap one value and `raw` to recover it.
+```julia
+abstract type Field{R} end
+struct Block{N,R} <: Field{R}; values::Array{Float64,N}; end
+struct Scalar{R} <: Field{R}; value::Float64; end
 
-```@example items
-level = tagged(Item, Level(5.5))
-raw(level).value
+@dispatchfamily Fields{R} = Field{R} refine=(Block{N,R} where {N in 1:2})
+
+struct Storage{R}
+    items::Vector{Fields{R}}
+end
 ```
 
-#### Add values to a tagged vector
+The alias inherits the bound on `R`. Use `(Field{R} where R<:Regime)` on the
+right-hand side to narrow it. Refinement prepares ranks 1 and 2, with ordinary
+Julia dispatch for other ranks.
 
-Use `push!` for one value and `append!` for a batch. Inserting a previously tagged value reuses its tag.
+Bounded expansion registers each concrete combination separately and creates
+no union alias. Later bounds may depend on earlier parameters.
+
+```julia
+@dispatchfamily (Field{R} where R<:Regime) refine=(Block{N,R} where {N in 1:2})
+@dispatchfamily (Item{R,S} where {R<:Regime,S<:Style}) hot=Scalar{R,S}
+```
+
+Use `@dispatchupdate Field` to discover new regimes with the saved settings.
+Bare `@dispatchupdate` refreshes all roots.
+
+#### Hot paths
+
+Set `hot=Count` to test that type first, or `hot=()` for a balanced tree.
 
 ```@example items
-items = tagged(Item, [Count(3)])
-push!(items, level)
-push!(items, Phasor(3 + 4im))
-append!(items, [Samples([1, 2, 3])])
+@dispatchfamily Item hot=Count
 nothing # hide
 ```
 
-#### Unwrap a batch
+#### Refining an open parameter
 
-`raw(items)` returns an array of the original values.
+Prepare ranks 1 and 2 for vector and matrix methods.
 
 ```@example items
-payloads = raw(items)
-@assert payloads[2] === raw(level) # hide
-nothing # hide
+const FloatArrays = Array{Float64}
+@dispatchfamily FloatArrays refine=(Array{Float64,N} where {N in 1:2})
+
+shape(::Vector{Float64}) = :vector
+shape(::Matrix{Float64}) = :matrix
+shape(a::FloatArrays) = size(a)
+
+v, m, cube = zeros(3), zeros(2, 3), zeros(2, 3, 4)
+map((v, m, cube)) do a
+    @turbodispatch result = shape(a::FloatArrays)
+end
 ```
 
 ## Defining and calling functions
 
-#### Dispatch on tagged arguments
-
-Annotate both tagged arguments with their declared family. The macro prepares the overload once per function and signature and leaves a direct call. Here `offset::Int` passes through.
-
 ```@example items
-shift(x::Count, offset::Int) = x.n + offset
-shift(x::Level, offset::Int) = round(Int, x.value) + offset
-shift(x::Phasor, offset::Int) = round(Int, abs(x.amplitude)) + offset
-shift(x::Samples, offset::Int) = sum(x.values) + offset
-@turbodispatch shift(::Item, offset::Int)
-nothing # hide
+shift(x::Count, k::Int) = x.n + k
+shift(x::Level, k::Int) = x.value + k
+shift(x::Phasor, k::Int) = x.amplitude + k
+shift(x::Samples, k::Int) = x.values .+ k
+items = familyunion(Item)[Count(3), Level(5.5)]
+k = 2
+@turbodispatch result = shift(items[2]::Item, k::Int)
 ```
 
 ```@example items
-# Both Item arguments participate in tagged dispatch.
-add_offset(a::Item, b::Item, offset::Int) = shift(a, 0) + shift(b, 0) + offset
-x, y = items[1], items[3]
-offset = 2
-@turbodispatch result = add_offset(x::Item, y::Item, offset::Int)
-
-result
+# Both Item arguments participate in dispatch.
+add_offset(x::Item, y::Item, k::Int) = shift(x, k) .+ shift(y, 0)
+@turbodispatch result = add_offset(items[1]::Item, items[2]::Item, k::Int)
 ```
 
-Once the overload is installed, call it directly.
+#### Dispatch tree for shift
 
-```@example items
-add_offset(x, y, 3)
-nothing # hide
-```
-
-#### Example dispatch tree for shift
-
-The `Phasor` at `items[3]` carries tag 3. Calling `shift(items[3], 2)` skips the branch for tags 1 and 2, then passes the original `Phasor` and the offset to the matching method. The generated overload follows this tree.
+The hot type `Count` is checked first. This example assumes the other type
+addresses sort as `Level`, `Phasor`, `Samples`. A miss calls Julia dispatch.
 
 ```julia
-function shift(x::TaggedArg{Item}, offset::Int)
-    value = raw(x)
-    if x.tag <= 2
-        if x.tag == 1
-            shift(value::Count, offset)
-        else
-            shift(value::Level, offset)
-        end
-    elseif x.tag == 3
-        shift(value::Phasor, offset)
+# Generated dispatcher for shift(x::Item, offset::Int), shown as an anonymous function
+function (x::Item, offset::Int)
+    address(T) = UInt(pointer_from_objref(T))
+    key = address(typeof(x))
+    if key == address(Count)
+        return shift(x::Count, offset)
+    elseif key <= address(Level)
+        key == address(Level) && return shift(x::Level, offset)
+    elseif key <= address(Phasor)
+        key == address(Phasor) && return shift(x::Phasor, offset)
     else
-        shift(value::Samples, offset)
+        key == address(Samples) && return shift(x::Samples, offset)
     end
+    return shift(x, offset)
 end
-```
-
-#### Refresh dispatch after changing a method
-
-Update the family after changing a method so existing tagged values use the revised definition.
-
-```@example items
-samples = items[4]
-before = shift(samples, 2)
-
-shift(x::Samples, offset::Int) = maximum(x.values) + offset
-@dispatchupdate Item
-(before, shift(samples, 2))
 ```
